@@ -13,11 +13,11 @@ python3 $S <子命令> <文件>
 | 子命令 | 用途 |
 |---|---|
 | `binwalk` | 扫描内嵌文件魔数（zip/png/jpg/gzip/pdf/rar/7z/sqlite/ELF/PEM） |
-| `tail` | **查文件正式结束符之后还有没有东西**（最常见的一类隐写） |
+| `tail` | **查文件正式结束符之后还有没有东西**（最常见的一类隐写）；支持 PNG / JPEG / GIF / ZIP / **MP4** |
 | `strings` | 抽可打印串，自动标可疑（flag/URL/base64/长 hex/密码字样） |
 | `lsb` / `lsbscan` | LSB 提取，rgb/rgba/r/g/b × 最低 2~3 位全扫 |
 | `exif` | 元数据 + PNG 文本块（tEXt/zTXt/iTXt） |
-| `pngchunks` | 逐个 PNG 块，标出非标准块 |
+| `pngchunks` | 逐个 PNG 块，标出非标准块；文本块直接解成 `Comment = 内容`（中文可读，坏块才退回字节） |
 | `zipinfo` | 不依赖 unzip：条目、注释、**伪加密**标志 |
 | `unzip` | 用标准库解压（支持 store/deflate） |
 | `qr` | zbarimg 识别二维码，**自动放大 2×/4× + 自动反色再试**，扫不出时还会说清原因（分辨率不足 / 大概不是真码） |
@@ -25,8 +25,12 @@ python3 $S <子命令> <文件>
 | `grid` | 点阵图切成格子读 bit 流，自动测格宽/相位/阈值，自动拼字节猜编码 |
 | `meta` | 类型、大小、熵（熵 >7.9 说明加密或压缩过） |
 | `hexdump` | 十六进制 + ASCII 对照 |
+| `hide-tail` | **反向**：往结束符后追加数据（出题 / 自测用） |
+| `hide-pngtext` | **反向**：插 PNG 文本块（含中文自动转 iTXt） |
+| `hide-lsb` | **反向**：写进像素 RGB 最低位，输出固定为 PNG |
+| `hide-grid` | **反向**：0/1 位流画成点阵图（唯一不需要输入文件） |
 
-## 六个坑
+## 七个坑
 
 **① LSB 绝对不能用"整体可打印率"筛选。**
 图里藏 20 字节 flag 时，后面几万个字节全是图像噪声，整体可打印率不到 10%，
@@ -90,6 +94,20 @@ JPEG 等其它格式依赖 Pillow。两者都缺时会说明原因，不是只�
 **⑥ 频谱图是音频隐写的主力。**
 `spec` 出图后**自己看**——文字、摩斯、坐标轴上的点都要人眼判断，
 没有任何算法能替你认。对 ARG 尤其如此（参见 `bilibili-forensics` 里的频谱分析流程）。
+
+**⑦ `hide-tail` 什么格式都收，但 `tail` 只认得五种。**
+追加字节不需要理解格式，所以**写入永远成功**；但检测要求能算出「文件的自然
+结尾」，而 `tail` 只支持 PNG / JPEG / GIF / ZIP / MP4。往 `.mkv` / `.wav` /
+纯文本里藏，`tail` 一定报「没有检测到」—— 那不是没藏进去，是查不出来。
+
+`hide-tail` 会在这种格式上提前警告并给出字节数，照着手工切就行：
+
+```bash
+ls -l 原文件 藏过的文件        # 差多少字节，尾部那段就是多少
+tail -c 33 藏过的文件          # 直接看那一段
+```
+
+判据：**先比文件大小，再决定是不是工具的问题**。大小没变才是真没藏进去。
 
 ## 点阵网格（grid）
 
@@ -167,6 +185,78 @@ python3 $S grid puzzle.png | python3 codec.py auto    -f /dev/stdin
 `grid | codec dec bin` 一步出结果，0.2 秒内。格宽/相位不用手调，
 图边留白被误数成一格时才需要 `--cols` / `--rows` 钉住。
 
+## 写入方向（hide-*）
+
+上面所有命令都是**取证**：把文件里藏的东西挖出来。这四个是反方向 —— 把数据
+藏进去，用来出题、自测，或者验证「我以为藏在这儿，工具查得出来吗」。
+
+```bash
+python3 $S hide-tail    cover.png --payload "答案在这里"
+python3 $S hide-pngtext cover.png --payload "提示：看第三行"
+python3 $S hide-lsb     cover.png --payload "FLAG{...}"
+python3 $S hide-grid    --payload 0101100111 --cols 5
+```
+
+| 命令 | 藏进哪儿 | 立刻用这个验证 |
+|---|---|---|
+| `hide-tail` | 文件结束符之后（PNG IEND / JPEG EOI / ZIP EOCD） | `tail` |
+| `hide-pngtext` | PNG 的 tEXt / iTXt 块（插在 IEND 之前） | `exif`、`pngchunks` |
+| `hide-lsb` | 每个像素 R/G/B 的最低位 | `lsb`、`lsbscan` |
+| `hide-grid` | 画成一张点阵图（不读输入文件） | `grid` |
+
+通用参数：`--payload 内容`（文本）、`--payload-file 文件`（任意字节，含二进制）、
+`--out 路径`（留空 = `原名.hidden.扩展名`）。
+
+### 三条硬约束
+
+**① 绝不覆盖原文件。** 默认在原名后插 `.hidden`；`--out` 指向原文件时**直接
+报错**，不是照写。比对走 `realpath`，所以 `./x.png` 与 `x.png`、符号链接都挡得住
+—— 这类「看起来不是同一个路径」的写法正是最容易出事的地方。
+
+**② `hide-lsb` 的输出固定是 PNG。** JPEG 走 DCT 有损压缩，写进最低位的数据一
+保存就被重新量化冲掉：藏的时候看着好好的，取的时候全是垃圾。所以允许读 JPEG，
+但把像素转存成新 PNG，并明确提示一句。**别把 output 再另存成 JPEG。**
+
+**③ 容量不够直接报错，不截断。**
+
+```
+藏不下：需要 64008 位，这张 200×100 的图只有 60000 位（200×100×3）。
+换大一点的图，或者先把内容压缩
+```
+
+静默截断会让人以为藏成功了、取的时候拿回半截数据，比一开始就失败糟得多。
+
+### 各自的能力边界
+
+- `hide-tail` 什么格式都收（追加字节不需要理解格式）。代价是**最好查**：
+  `tail` 一秒就出来。
+- `hide-pngtext` 只收 PNG —— tEXt/iTXt 是 PNG 专有的块。内容全是 latin-1 时写
+  `tEXt`，含中文自动转 `iTXt`（UTF-8）。`--key` 改关键词，默认 `Comment`。
+- `hide-lsb` 只用 RGB 三通道，**不做 rgba**：`_png_encode_rgb` 输出的是 RGB，
+  写进 alpha 平面的位会在编码时被丢掉，那等于「藏了但取不出来」。容量 =
+  宽 × 高 × 3 位。
+- `hide-grid` 只收 0/1。要藏文本就先转位流：`codec.py enc bin -t 「文本」`。
+
+### 藏完怎么取
+
+```bash
+python3 $S tail   cover.hidden.png      # 结束符之后那串字节
+python3 $S exif   cover.hidden.png      # Comment / iTXt 那一行
+python3 $S lsb    cover.hidden.png      # 通道=rgb bit=0
+python3 $S grid   grid.png | python3 codec.py dec bin -f /dev/stdin
+```
+
+`lsb` 对中文 payload 会多打一行 `UTF-8:`。它原本只按 ASCII 找最长可打印片段，
+而中文一个字节都不在 32~126 里，于是只报出中文前面那截（`LSB_SECRET_` 而不是
+`LSB_SECRET_中文`）—— 看着像只藏了一半。纯 ASCII 时两者等长，不多打，输出和
+以前一模一样。
+
+### 一个容易忽略的性质
+
+`hide-tail` 虽然最好查，对 **ZIP** 却有个特别之处：追加在 EOCD 之后，
+`unzip` 和资源管理器照样能正常打开（它们读到 EOCD 就停），而 `tail` 能看见
+那段数据。要造「看起来完全正常、但多了点东西」的文件，这条最好用。
+
 ## 环境依赖
 
 | 功能 | 依赖 | 本机 |
@@ -191,4 +281,11 @@ python3 $S exif     suspicious.png     # 元数据/文本块
 python3 $S binwalk  suspicious.png     # 内嵌文件
 python3 $S lsb      suspicious.png     # 像素位
 python3 $S pngchunks suspicious.png    # 非标准块
+```
+
+自己藏一个（写完立刻用对面那个命令验一遍，能读出来才算真藏进去了）：
+
+```bash
+python3 $S hide-lsb cover.png --payload "FLAG{this_is_it}"
+python3 $S lsb      cover.hidden.png
 ```

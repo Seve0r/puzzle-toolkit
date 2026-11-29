@@ -28,7 +28,7 @@ Windows 上直接双击 `启动界面.bat`。
 | 编码 | 文本 | 37 种编码的解码/编码、自动识别、识别格式、全试一遍 |
 | 古典密码 | 文本 | 凯撒 / 维吉尼亚 / 仿射 / 培根 / 栅栏 / 列置换 / Playfair / ADFGX / 键盘 / T9 等 16 个 |
 | 哈希 | 文本 | 识别、字典爆破、**按格式穷举**、XOR、AES、RC4、RSA、JWT |
-| 隐写取证 | **文件** | binwalk / LSB / strings / exif / 二维码 / 频谱图 等 13 个 |
+| 隐写取证 | **文件** | binwalk / LSB / strings / exif / 二维码 / 频谱图 等 17 个，其中 4 个是**反方向**的「藏」（`hide-*`） |
 | 进制 | 文本 | 输入一个数，**2..36 共 35 行全部列出**，每行独立可复制；边打边转 |
 
 界面和命令行**用的是同一份代码** —— 它只是 `import` 后调用，所以修了脚本的 bug，
@@ -39,8 +39,11 @@ Windows 上直接双击 `启动界面.bat`。
 - **`ui.py` 和 `ui_params.py` 必须一起更新**。后者是选项卡与参数表，只换前者会
   导致下拉框空白、按钮点了没反应（新版会明确提示是哪个文件旧了）。
 - **隐写取证必须选文件**，输入框会被禁用 —— 那些命令要的是原始字节，
-  把 PNG / MP3 当文本读会直接损坏数据。
-- **频谱图会直接显示在结果区**（点击可放大），不用再去临时目录里翻文件。
+  把 PNG / MP3 当文本读会直接损坏数据。唯一的例外是 `hide-grid`：它的输入是
+  一串 0/1 位流，不用选文件，内容填在参数区。
+- **产物会直接显示在结果区**并带「⬇ 保存」链接：频谱图、`hide-*` 藏好的新文件
+  都不用再去临时目录里翻。图片可以点击放大，非图片（比如追加了数据的 zip）
+  只有下载链接，因为它没法当图显示。
 
 ## 快速开始
 
@@ -309,12 +312,12 @@ J K Q U，labuse 缺 W X Y Z），碰不到的图形解出来是 `?`。
 | 命令 | 说明 |
 |---|---|
 | `stego binwalk <文件>` | 扫描内嵌文件特征 |
-| `stego tail <文件>` | 检测文件尾附加数据（IEND / EOI / GIF trailer 之后） |
+| `stego tail <文件>` | 检测文件尾附加数据（PNG IEND / JPEG EOI / GIF trailer / ZIP EOCD / **MP4 box 链**之后） |
 | `stego strings <文件> [-n 6]` | 可打印字符串，标出可疑项（flag / URL / base64 / 长 hex） |
 | `stego lsb <图片>` | 逐通道 LSB 提取 |
 | `stego lsbscan <图片>` | 更彻底：1~3 位、6 种通道组合 |
 | `stego exif <图片>` | 读元数据（EXIF / PNG 文本块 / 注释） |
-| `stego pngchunks <png>` | 列出 PNG 每个块，标出可疑块 |
+| `stego pngchunks <png>` | 列出 PNG 每个块，标出可疑块；文本块直接解成 `Comment = 内容`（中文可读） |
 | `stego zipinfo <zip>` | 不依赖 unzip：列条目、注释、伪加密标记 |
 | `stego unzip <zip> [--out 目录]` | 解压到目录（只支持 store/deflate，加密条目跳过，带路径越界防护） |
 | `stego hexdump <文件> [-l N]` | 十六进制查看 |
@@ -322,6 +325,14 @@ J K Q U，labuse 缺 W X Y Z），碰不到的图形解出来是 `?`。
 | `stego spec <音频> [--out 图.png]` | 生成频谱图（看隐藏的摩斯/文字） |
 | `stego grid <图片>` | 点阵图切成格子，自动测格宽/相位/阈值，输出 **0/1 点阵**（分析走 stderr），解码交给 `codec dec bin` |
 | `stego meta <文件>` | 文件类型 + 尺寸 + 熵 |
+| `stego hide-tail <文件> --payload 文本` | **藏**：往结束符后追加数据；`--payload-file` 可藏二进制 |
+| `stego hide-pngtext <png> --payload 文本` | **藏**：插 PNG 文本块（含中文自动用 iTXt），`--key` 改关键词 |
+| `stego hide-lsb <图片> --payload 文本` | **藏**：写进像素 RGB 最低位，输出固定为 PNG |
+| `stego hide-grid --payload 0101 --cols 5` | **藏**：0/1 位流画成点阵图（唯一不需要输入文件的） |
+
+四个 `hide-*` 通用的：`--payload 内容` / `--payload-file 文件` / `--out 输出路径`。
+**默认输出 `原名.hidden.扩展名`，绝不覆盖原文件；`--out` 指向原文件会直接报错。**
+藏完用上面 `tail` / `exif` / `lsb` / `grid` 就能原样读回来。
 
 ### num.py —— 进制转换
 

@@ -326,58 +326,83 @@ def _run_subcommand(module, action, params, operand, extra=None):
             "error": "" if code == 0 else (both.splitlines()[-1] if both else "执行失败")}
 
 
+# spec 和四个 hide-* 都会产出文件；hide-grid 是唯一不吃输入文件的（输入是位流）
+_STEGO_PRODUCES = {"spec", "hide-tail", "hide-pngtext", "hide-lsb", "hide-grid"}
+_STEGO_NO_INPUT = {"hide-grid"}
+_MIME_BY_EXT = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+}
+
+
 def _run_stego(action, params, payload):
     """stego 的全部子命令都吃文件路径，而且多数要**原始字节**。
 
     ★ 界面原先用 `file.text()` 读文件 —— 那是把字节当 UTF-8 文本解码，
       对 PNG / MP3 会直接损坏数据（再把字符串写回去，字节就变了）。
       所以这里收前端传来的 base64，落地成临时文件，交给 stego，用完删掉。
+
+    ★ 写入方向（hide-*）和 spec 一样会产出文件。临时文件在 finally 里就要删，
+      所以必须在删之前读成 base64 一起返回，前端拿 `file_b64` 预览或下载。
     """
     b64 = payload.get("file_b64")
-    if not b64:
+    if not b64 and action not in _STEGO_NO_INPUT:
         return {"ok": False, "error": "这个功能需要先选一个文件"}
-    try:
-        raw = base64.b64decode(b64)
-    except Exception as e:
-        return {"ok": False, "error": "文件数据解析失败：%s" % e}
+    raw = b""
+    if b64:
+        try:
+            raw = base64.b64decode(b64)
+        except Exception as e:
+            return {"ok": False, "error": "文件数据解析失败：%s" % e}
 
-    suffix = os.path.splitext(payload.get("filename") or "")[1] or ".bin"
+    orig_name = payload.get("filename") or ""
+    suffix = os.path.splitext(orig_name)[1] or ".bin"
     fd, path = tempfile.mkstemp(suffix=suffix)
-    produced = None          # stego 自己生成的产物（spec 的 PNG），也要清掉
+    produced = None          # 产物文件（spec 的 PNG / hide-* 藏好的新文件）
+    out_ext = ".png"
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
         params = dict(params or {})
-        if action == "spec":
-            # spectrum() 默认写死到 `$TMPDIR/spectrum.png`：两个请求同时跑会
-            # 互相覆盖（还会撞上命令行自己留下的同名文件）。这里显式给一个
-            # 唯一路径，读完图连它一起删。
-            fd_out, produced = tempfile.mkstemp(suffix=".png", prefix="spec_")
+        if action in _STEGO_PRODUCES:
+            # 预先给一个唯一路径：spectrum() 默认写死到 `$TMPDIR/spectrum.png`，
+            # 两个请求同时跑会互相覆盖；hide-* 则需要一个读完就能删的地方。
+            if action == "hide-tail":
+                out_ext = suffix      # 追加数据不改格式，产物和原文件同扩展名
+            fd_out, produced = tempfile.mkstemp(suffix=out_ext, prefix="out_")
             os.close(fd_out)
             params["out"] = produced
         res = _run_subcommand(stego, action, params, path)
-        # spec 会生成 PNG 但只把路径 print 出来，界面拿到一串文字没意义。
-        # 顺手把图读成 base64 一起返回，前端直接 <img> 显示。
-        if action == "spec" and res.get("ok"):
-            have = bool(produced) and os.path.isfile(produced) \
-                and os.path.getsize(produced) > 0
-            if not have:
-                # 兜底：万一没按 --out 写（报错提前返回之类），从它打印的
-                # 输出里取路径 —— 但只认临时目录里的，免得不小心删到用户文件。
-                lines = (res.get("result") or "").strip().splitlines()
-                cand = lines[-1].strip() if lines else ""
-                if (cand and os.path.isfile(cand)
-                        and os.path.realpath(os.path.dirname(cand))
-                        == os.path.realpath(tempfile.gettempdir())):
-                    produced, have = cand, True
-            if have:
-                with open(produced, "rb") as f:
-                    res["image_b64"] = base64.b64encode(f.read()).decode()
-                res["image_name"] = "spectrum.png"
+
+        have = bool(produced) and os.path.isfile(produced) \
+            and os.path.getsize(produced) > 0
+        if action in _STEGO_PRODUCES and res.get("ok") and not have:
+            # 兜底：万一没按 --out 写（报错提前返回之类），从它打印的最后一行
+            # 取路径 —— 但只认临时目录里的，免得不小心读到用户的文件。
+            lines = (res.get("result") or "").strip().splitlines()
+            cand = lines[-1].strip() if lines else ""
+            if (cand and os.path.isfile(cand)
+                    and os.path.realpath(os.path.dirname(cand))
+                    == os.path.realpath(tempfile.gettempdir())):
+                produced, have = cand, True
+                out_ext = os.path.splitext(cand)[1] or out_ext
+        if res.get("ok") and have:
+            with open(produced, "rb") as f:
+                res["file_b64"] = base64.b64encode(f.read()).decode()
+            if action == "spec":
+                res["file_name"] = "spectrum.png"
+            elif action == "hide-grid":
+                res["file_name"] = "grid.png"
+            else:
+                stem = os.path.splitext(orig_name)[0] or "file"
+                ext = (os.path.splitext(orig_name)[1] or out_ext
+                       if action == "hide-tail" else ".png")
+                res["file_name"] = stem + ".hidden" + ext
+            res["file_mime"] = _MIME_BY_EXT.get(out_ext.lower(),
+                                                "application/octet-stream")
         return res
     finally:
-        # 以前只删输入临时文件，spec 生成的 PNG 就留在 $TMPDIR 里越攒越多。
-        # 图内容已经转成 base64 返回，删掉不影响界面显示。
+        # 内容都转成 base64 带回前端了，删临时文件不影响界面
         for p in (path, produced):
             if not p:
                 continue
@@ -995,6 +1020,14 @@ PAGE = r"""<!DOCTYPE html>
     color:var(--dim); background:rgba(13,15,19,.85); padding:2px 7px;
     border-radius:3px;
   }
+  /* 下载入口：非图片产物（比如追加了数据的 zip）没有 <img> 可用，
+     必须给一个能点的链接，否则东西生成出来了却拿不到手里 */
+  #preview .dl {
+    color:var(--fg); font-size:13px; text-decoration:none;
+    border:1px solid var(--line); border-radius:5px; padding:8px 14px;
+    background:#161b22;
+  }
+  #preview .dl:hover { border-color:#6ea8fe; }
   #preview .wrap { position:relative; display:flex; align-items:center;
                    justify-content:center; width:100%; height:100%; }
   body.img-on #output { display:none; }
@@ -1313,30 +1346,49 @@ function showLog(res) {
   if (parts.length) say(parts.join("\n"));
 }
 
-// 图片预览：stego 的 spec 会产出 PNG，后端转成 base64 一起返回
-function showImage(b64, name) {
+// 产物预览：spec 的频谱图、hide-* 藏好的新文件都走这里。
+// 图片给预览 + 下载；非图片（比如尾部追加了数据的 zip）只给下载链接，
+// 否则会出现「生成成功了但东西拿不到手里」。
+function showFile(b64, name, mime) {
   const box = $("preview");
   box.innerHTML = "";
+  const m = mime || "image/png";
+  const isImg = m.indexOf("image/") === 0;
   const on = !!b64;
   box.classList.toggle("on", on);
-  document.body.classList.toggle("img-on", on);
+  document.body.classList.toggle("img-on", on && isImg);
   if (!on) return;
+
+  const src = "data:" + m + ";base64," + b64;
+  const label = name || "产物";
 
   const wrap = document.createElement("div");
   wrap.className = "wrap";
-  const img = document.createElement("img");
-  img.src = "data:image/png;base64," + b64;
-  img.alt = name || "频谱图";
-  img.onclick = () => {                    // 点一下开新标签看原尺寸
-    const w = window.open();
-    if (w) w.document.write('<title>' + (name || "频谱图") +
-      '</title><body style="margin:0;background:#111"><img src="' + img.src +
-      '" style="max-width:100%">');
-  };
-  wrap.appendChild(img);
+
+  if (isImg) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = label;
+    img.onclick = () => {                  // 点一下开新标签看原尺寸
+      const w = window.open();
+      if (w) w.document.write('<title>' + label +
+        '</title><body style="margin:0;background:#111"><img src="' + src +
+        '" style="max-width:100%">');
+    };
+    wrap.appendChild(img);
+  }
+
+  const a = document.createElement("a");
+  a.href = src;
+  a.download = label;
+  a.textContent = "⬇ 保存 " + label;
+  a.className = "dl";
+  wrap.appendChild(a);
+
   const bar = document.createElement("div");
   bar.className = "hintbar";
-  bar.textContent = (name || "spectrum.png") + "　点击图片可放大";
+  bar.textContent = isImg ? label + "　点击图片可放大"
+                          : label + "　不是图片，点上面的链接保存";
   wrap.appendChild(bar);
   box.appendChild(wrap);
 }
@@ -1371,7 +1423,7 @@ function renderCandidates(list) {
 }
 
 async function doAuto() {
-  showImage(null);
+  showFile(null);
   const res = await call({ action: "auto", text: input.value });
   renderCandidates([]);
   if (!res.ok) { output.value = ""; say("失败：" + res.error, "err"); return; }
@@ -1398,7 +1450,7 @@ async function doAuto() {
 }
 
 async function doStruct() {
-  showImage(null);
+  showFile(null);
   const res = await call({ action: "struct", text: input.value });
   renderCandidates([]);
   if (!res.ok) { say("失败：" + res.error, "err"); return; }
@@ -1479,6 +1531,13 @@ function renderParams() {
       ctl.value = (p.default !== undefined) ? p.default : "";
       if (p.min !== undefined) ctl.min = p.min;
       if (p.max !== undefined) ctl.max = p.max;
+    } else if (p.type === "textarea") {
+      // 长内容用多行框：写入方向的 payload 和 hide-grid 的位流动辄几百上千字符，
+      // 塞进单行 input 里看不全貌，改一个位置都得左右挪着找。
+      ctl = document.createElement("textarea");
+      ctl.rows = p.rows || 3;
+      ctl.placeholder = p.placeholder || "";
+      if (p.default !== undefined) ctl.value = p.default;
     } else {
       ctl = document.createElement("input");
       ctl.type = "text";
@@ -1739,7 +1798,7 @@ function paramValues() {
 }
 
 async function doDecodeOrEncode(dir) {
-  showImage(null);
+  showFile(null);
   const payload = { action: dir, name: encSel.value, text: input.value };
   const pv = paramValues();
   // mode 是界面上的合成概念，拆回后端认识的 best / deep
@@ -1772,7 +1831,7 @@ async function doDecodeOrEncode(dir) {
 }
 
 async function doBrute() {
-  showImage(null);
+  showFile(null);
   const res = await call({ action: "brute", text: input.value });
   if (!res.ok) { say("失败：" + res.error, "err"); return; }
   const list = res.candidates || [];
@@ -1825,7 +1884,8 @@ async function doRun() {
   renderCandidates([]);
   output.value = res.result || "";
   $("outmeta").textContent = "";
-  showImage(res.image_b64 || null, res.image_name);   // 非 spec 时这会把图清掉
+  // 没有产物时这会把预览区清掉（普通解码不产出文件）
+  showFile(res.file_b64 || null, res.file_name, res.file_mime);
   // 脚本的分析走 stderr、被后端收进 res.log，显示在底部提示条，
   // 结果框里只留结果。
   const notes = (res.log || "").trim();

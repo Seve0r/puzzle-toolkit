@@ -5,7 +5,8 @@
 
 子命令：
   binwalk <file>              扫描内嵌文件特征（zip/png/jpg/gzip/pdf/rar/7z/sqlite/ELF）
-  tail <file>                 检测文件尾附加数据（IEND / EOI / GIF 结束符之后的字节）
+  tail <file>                 检测文件尾附加数据（PNG IEND / JPEG EOI / GIF 结束符 /
+                              ZIP EOCD / MP4 box 链之后的字节）
   strings <file> [-n 6]       可打印字符串，并标出可疑项（flag/URL/base64/长 hex）
   lsb <image>                 逐通道 LSB 提取，输出所有候选（含正序/倒序、RGB/RGBA）
   lsbscan <image>             同上但更彻底：1~3 位、6 种通道组合
@@ -24,6 +25,16 @@
                               （自动测格宽/相位/阈值；--cell/--off/--cols/--rows 可覆盖）
   meta <file>                 文件类型 + 尺寸 + 熵
 
+写入方向（反着来：把数据藏进文件。默认输出「原名.hidden.扩展名」，绝不覆盖原文件）：
+  hide-tail <file>            往文件尾追加数据（结束符之后，文件照样能正常打开）
+  hide-pngtext <png>          插一个 PNG 文本块（Latin-1 用 tEXt，含中文自动转 iTXt）
+  hide-lsb <image>            写进每个像素 RGB 的最低位（输出固定为 PNG）
+  hide-grid                   把 0/1 位流画成点阵图（唯一不需要输入文件的）
+  这四个通用的：--payload 「内容」 / --payload-file 文件 / --out 输出路径
+  hide-pngtext 另有 --key（关键词，默认 Comment）；
+  hide-grid 另有 --cols/--rows（网格尺寸）、--cell（每格像素，默认 10）
+  藏完用上面 tail / exif / lsb / grid 就能原样读回来。
+
 通用：
   -q, --quiet                 只输出结果
 
@@ -31,6 +42,9 @@
   stego.py binwalk mystery.png
   stego.py tail photo.jpg
   stego.py lsbscan cover.png
+  stego.py hide-tail cover.png --payload "答案在这里"
+  stego.py hide-lsb cover.png --payload "答案在这里" --out out.png
+  stego.py hide-grid --payload 0101100 --cols 5 --out grid.png
 """
 import sys
 import os
@@ -167,6 +181,44 @@ def _gif_end(data):
     return None
 
 
+# ISO BMFF（MP4 / MOV / M4A）的常见首 box。拿它当门禁，而不是一律去解析
+# box 链 —— 否则任何二进制都会被当成 MP4 硬解一遍，报一堆假偏移。
+_ISO_LEAD = (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"styp")
+
+
+def _iso_end(data):
+    """MP4/MOV 的结束位置：顺着 box 链一直走到头。
+
+    结构：每个 box = 4 字节大端长度 + 4 字节类型 + (size-8) 字节数据。
+      · size == 0  表示「一直到文件结尾」，那就不存在「之后还有东西」
+      · size == 1  表示真长度在后面 8 字节（64 位），用于超过 4GB 的 mdat
+
+    走到某个位置不再是合法 box（类型不是 4 个可打印字符 / 长度越界）就停，
+    那个位置就是文件的自然结尾 —— 之后的全是附加数据。
+    """
+    n = len(data)
+    pos = 0
+    while pos + 8 <= n:
+        size = struct.unpack(">I", data[pos:pos + 4])[0]
+        typ = data[pos + 4:pos + 8]
+        if not all(32 <= c < 127 for c in typ):
+            break                       # 类型字段不是 ASCII，说明已经不是 box
+        if size == 0:
+            return n
+        if size == 1:
+            if pos + 16 > n:
+                break
+            size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            if size < 16:
+                break
+        elif size < 8:
+            break
+        if pos + size > n:
+            break                       # 声明的长度超出文件，说明到这儿断了
+        pos += size
+    return pos
+
+
 def tail_data(data):
     """找"文件正式结束符之后还有东西"的情况"""
     res = []
@@ -186,6 +238,13 @@ def tail_data(data):
     end = _gif_end(data)
     if end is not None and end < len(data):
         res.append(("GIF trailer", end, data[end:]))
+    # MP4 / MOV / M4A（ISO BMFF）：box 链走到头，剩下的就是附加数据。
+    # 以前这里没有，于是「藏进 mp4 的文件尾内容」用 tail 一律查不到 ——
+    # 藏进去了、检测说没有，看着像功能坏了。
+    if len(data) >= 8 and data[4:8] in _ISO_LEAD:
+        end = _iso_end(data)
+        if 0 < end < len(data):
+            res.append(("MP4 box 链", end, data[end:]))
     # ZIP（找最后一个 EOCD 之后）
     i = data.rfind(b"PK\x05\x06")
     if i >= 0 and i + 22 <= len(data):
@@ -194,6 +253,26 @@ def tail_data(data):
         if end < len(data):
             res.append(("ZIP EOCD", end, data[end:]))
     return res
+
+
+def tail_kind(data):
+    """能算出「文件自然结尾」的格式名；算不出来返回 None。
+
+    给 `hide-tail` 用：**藏得进去不代表取得回来**。`tail` 只认这几种格式的
+    结束标记，其他格式（mkv / avi / wav / 纯文本）追加了也查不出来 —— 那时候
+    必须藏之前就说一句，否则用户看到「藏成功了、检测说没有」，会以为功能坏了。
+    """
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "PNG"
+    if data[:3] == b"\xff\xd8\xff":
+        return "JPEG"
+    if _gif_end(data) is not None:
+        return "GIF"
+    if data.rfind(b"PK\x05\x06") >= 0:
+        return "ZIP"
+    if len(data) >= 8 and data[4:8] in _ISO_LEAD:
+        return "MP4/MOV"
+    return None
 
 
 def strings(data, minlen=6):
@@ -300,6 +379,30 @@ def longest_printable(b, minlen=8):
     if len(cur) > len(best):
         best = bytes(cur)
     return best if len(best) >= minlen else b""
+
+
+def utf8_head(b, minlen=4, limit=400):
+    """取开头能按 UTF-8 完整解出来的那段（中文 payload 靠它显示）。
+
+    `longest_printable` 只认 ASCII 32~126，而 UTF-8 的中文一个字节都不在里面，
+    所以藏了「中文」两个字，那边只会报出中文前面那截 ASCII —— 看着像只藏了
+    一半，其实数据是全的。这里单独按 UTF-8 再试一次。
+
+    判据要求可打印占比 ≥ 0.9：随机像素位流里碰巧解出几个合法 UTF-8 多字节
+    序列是常事，不卡占比的话每个候选都会多出一行乱码。
+    """
+    b = b.split(b"\x00", 1)[0][:limit]      # \x00 是 hide-lsb 补的结束符
+    if not b:
+        return ""
+    for cut in range(len(b), 0, -1):
+        try:
+            t = b[:cut].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        good = sum(1 for c in t if c.isprintable())
+        if good >= minlen and good / max(1, len(t)) >= 0.9:
+            return t
+    return ""
 
 
 def lsb_scan(path, max_bit=3):
@@ -1276,6 +1379,206 @@ def print_grid(res, quiet=False):
     print("\n".join(lines))
 
 
+# ---------------------------------------------------------------- 写入方向（hide-*）
+#
+# 上面十几个子命令都是「取证」：从文件里把藏的东西挖出来。
+# 这一组是反方向：把数据藏进去，用来出题、自测、或者验证自己理解得对不对
+# （"我以为藏在这儿，工具查出来了吗"）。
+#
+# ★ 三条硬约束，改这段之前先读一遍 —— 每一条都对应一类会骗到人的失败：
+#
+#   ① **绝不覆盖原文件**。出题时原图要反复用，覆盖了不可逆。默认输出
+#      `原名.hidden.扩展名`；`--out` 指向原文件时**直接报错**，不是照写。
+#   ② **LSB 输出永远是 PNG**。JPEG 走 DCT 有损压缩，写进最低位的数据一存
+#      就被重新量化冲掉 —— 藏的时候看着好好的，取的时候全是垃圾。所以这里
+#      允许读 JPEG，但把像素转存成新 PNG，并明确说一句。
+#   ③ **容量不够要报错，不能截断**。静默截断会让人以为藏成功了，取的时候
+#      拿回半截数据，比一开始就失败糟得多。
+
+
+def _payload_of(text, file_path):
+    """要藏的内容：`--payload`（文本）或 `--payload-file`（文件，二进制安全）。"""
+    if file_path:
+        return read(file_path)
+    if text is None:
+        raise ValueError("要给 --payload 「要藏的内容」 或 --payload-file 文件路径")
+    if text == "":
+        raise ValueError("--payload 是空的，没东西可藏")
+    return text.encode("utf-8")
+
+
+def _hide_dst(path, out, force_ext=None):
+    """算输出路径。给了 --out 就用它，否则在原名后插 .hidden。
+
+    force_ext 用于「输出格式和输入不同」的情况（hide-lsb 一律 PNG）。
+    """
+    if out:
+        # 用 realpath 比较：`./x.png` 与 `x.png`、符号链接、以及大小写不敏感的
+        # 文件系统都要挡住 —— 这类"看起来不是同一个路径"的写法最危险。
+        if os.path.realpath(out) == os.path.realpath(path):
+            raise ValueError(
+                "输出路径和原文件是同一个 —— 会覆盖原图且不可逆，换一个 --out")
+        d = os.path.dirname(os.path.abspath(out))
+        if d:
+            os.makedirs(d, exist_ok=True)
+        return out
+    d = os.path.dirname(os.path.abspath(path))
+    stem, ext = os.path.splitext(os.path.basename(path))
+    return os.path.join(d, stem + ".hidden" + (force_ext or ext))
+
+
+def _png_chunk_bytes(typ, body):
+    """打包一个 PNG 块（长度 + 类型 + 数据 + CRC）。"""
+    return (struct.pack(">I", len(body)) + typ + body +
+            struct.pack(">I", zlib.crc32(typ + body) & 0xFFFFFFFF))
+
+
+def hide_tail(path, payload, out=None):
+    """往文件正式结束符之后追加数据。最原始、最不容易出岔子的一种藏法。
+
+    追加在 PNG 的 IEND、JPEG 的 EOI、ZIP 的 EOCD 之后 —— 标准工具读到结束符
+    就停，后面这些字节它们根本不看，所以文件照样能正常打开。
+    """
+    data = read(path)
+    dst = _hide_dst(path, out)
+    with open(dst, "wb") as f:
+        f.write(data + payload)
+    return dst, len(data), len(payload)
+
+
+def hide_pngtext(path, text, out=None, key="Comment"):
+    """插一个 PNG tEXt（纯 latin-1）或 iTXt（含中文）块。
+
+    只收 PNG：tEXt/iTXt 是 PNG 专有的块，JPEG/GIF 没有这个位置。
+    新块插在 IEND **之前**，其余字节原样搬运 —— 不重建文件，所以几十 MB 的
+    IDAT 也不用重算 CRC，原图逐字节不变，只是中间多了个块。
+    """
+    data = read(path)
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("只能藏进 PNG —— tEXt/iTXt 是 PNG 专有的块，别的格式没有这个位置")
+    if not text:
+        raise ValueError("要藏的内容是空的")
+    try:
+        k = key.encode("latin-1")
+    except UnicodeEncodeError:
+        raise ValueError("关键词（--key）只能用 latin-1 字符；默认的 Comment 就够用")
+
+    # tEXt 按规范只收 latin-1，写中文会直接编不出来 —— 退回 iTXt（UTF-8），
+    # 否则用户一写中文就报错，而这个功能对中文内容恰恰最常用。
+    try:
+        body = k + b"\x00" + text.encode("latin-1")
+        typ = b"tEXt"
+    except UnicodeEncodeError:
+        # iTXt 结构：keyword\0 压缩标志(1) 压缩方法(1) 语言标签\0 译名\0 正文
+        body = k + b"\x00" + b"\x00\x00" + b"\x00" + b"\x00" + text.encode("utf-8")
+        typ = b"iTXt"
+
+    i = data.rfind(b"IEND")
+    if i < 4:
+        raise ValueError("这个 PNG 没有 IEND 块，结构不完整")
+    start = i - 4                       # 退到 IEND 的 4 字节长度字段前面
+    dst = _hide_dst(path, out, ".png")
+    with open(dst, "wb") as f:
+        f.write(data[:start] + _png_chunk_bytes(typ, body) + data[start:])
+    return dst, typ.decode("latin-1"), len(body)
+
+
+def hide_lsb(path, payload, out=None):
+    """把数据写进每个像素 R/G/B 的最低位。
+
+    位序和 lsb_extract(channels="rgb") 完全一致：像素 0 的 R、G、B，然后
+    像素 1 的 R、G、B…… 所以 `lsb` / `lsbscan` 能原样读回来。
+
+    ★ 只支持 RGB 三通道，不做 rgba：_png_encode_rgb 输出的是 RGB，写进 alpha
+      平面的位会在编码时被丢掉 —— 那等于"藏了但取不出来"，是最坏的一种骗人。
+    """
+    w, h, planes = canvas_of(path)
+    R, G, B = bytearray(planes[0]), bytearray(planes[1]), bytearray(planes[2])
+
+    # 末尾补一个 \x00：提取靠「最长连续可打印片段」，碰上 0 就断开，正好停在
+    # 写入结束的位置。不补的话，位流后面接的是原图 LSB 噪声，万一碰巧连着几个
+    # 可打印字节，取出来就会拖一串垃圾。
+    data = payload + b"\x00"
+    bits = []
+    for byte in data:
+        for k in range(7, -1, -1):      # 高位在前，和 bytes_to_bits 一致
+            bits.append((byte >> k) & 1)
+
+    cap = w * h * 3                     # 每像素 3 位（R/G/B 各 1 位）
+    if len(bits) > cap:
+        raise ValueError(
+            "藏不下：需要 %d 位，这张 %d×%d 的图只有 %d 位（%d×%d×3）。"
+            "换大一点的图，或者先把内容压缩"
+            % (len(bits), w, h, cap, w, h))
+
+    planes_out = (R, G, B)
+    for i, b in enumerate(bits):
+        px, ci = divmod(i, 3)
+        tgt = planes_out[ci]
+        tgt[px] = (tgt[px] & 0xFE) | b      # 只改最低位，肉眼看不出来
+
+    dst = _hide_dst(path, out, ".png")
+    with open(dst, "wb") as f:
+        f.write(_png_encode_rgb(w, h, bytes(R), bytes(G), bytes(B)))
+    return dst, len(bits), w * h
+
+
+def hide_grid(bits_text, out=None, cols=None, rows=None, cell=10):
+    """把 0/1 位流画成点阵图 —— `grid` 的反方向。
+
+    输入就是 `stego.py grid` 标准输出的那串 0/1（换行/空格会被忽略），
+    所以「读出来 → 改几个 → 画回去」是闭环的。
+    """
+    s = re.sub(r"\s+", "", bits_text or "")
+    if not s:
+        raise ValueError("要给一串 0/1（可以把 stego.py grid 读出来的那串直接粘过来）")
+    bad = set(s) - set("01")
+    if bad:
+        raise ValueError(
+            "只收 0/1，里面有 %r —— 文本要先转成位流：codec.py enc bin -t 「文本」"
+            % "".join(sorted(bad))[:20])
+    n = len(s)
+    if cell < 2:
+        raise ValueError("--cell 至少 2 像素，1 像素的格子边界分不清，网格检测会跑偏")
+
+    if cols and rows:
+        if cols * rows < n:
+            raise ValueError("列×行 = %d 格，装不下 %d 位" % (cols * rows, n))
+    elif cols:
+        rows = -(-n // cols)            # 向上取整
+    elif rows:
+        cols = -(-n // rows)
+    else:
+        # 不给就取接近正方形 —— 太扁的图格宽自动检测容易挑错周期
+        cols = int(math.ceil(math.sqrt(n)))
+        rows = -(-n // cols)
+
+    W, H = cols * cell, rows * cell
+    bg, fg = 255, 0                     # 白底黑块，和 Otsu 二值化的默认假设一致
+    plane = bytes([bg]) * (W * H)
+    R, G, B = bytearray(plane), bytearray(plane), bytearray(plane)
+
+    for y in range(rows):
+        base = y * cols
+        for x in range(cols):
+            idx = base + x
+            if idx >= n or s[idx] != "1":
+                continue                # 背景已经铺好了，只画前景
+            for dy in range(cell):
+                off = (y * cell + dy) * W + x * cell
+                R[off:off + cell] = b"\x00" * cell
+                G[off:off + cell] = b"\x00" * cell
+                B[off:off + cell] = b"\x00" * cell
+
+    dst = out or "grid.png"
+    d = os.path.dirname(os.path.abspath(dst))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(_png_encode_rgb(W, H, bytes(R), bytes(G), bytes(B)))
+    return dst, cols, rows, n, W, H
+
+
 # ---------------------------------------------------------------- 杂项
 
 def entropy(b):
@@ -1375,7 +1678,8 @@ def main():
     if len(argv) > 1 and argv[1] in ("-h", "--help"):
         print(__doc__)
         return 0
-    if len(argv) < 2 and cmd not in ("help",):
+    # hide-grid 是唯一不吃输入文件的子命令（输入是位流），不能拿「缺文件」拦它
+    if len(argv) < 2 and cmd not in ("help", "hide-grid"):
         _err("缺少文件参数")
         return 2
     path = argv[1] if len(argv) > 1 else None
@@ -1439,6 +1743,12 @@ def main():
             for flen, ch, bit, data, frag in rows[:8]:
                 print("通道=%-4s bit=%d  最长可读片段=%d 字节" % (ch, bit, flen))
                 print("  %r" % frag[:200])
+                # 中文 payload：frag 断在第一个非 ASCII 字节上，看着像只藏了
+                # 一半。utf8_head 能把整段（含中文）解出来，此时才多打一行；
+                # 纯 ASCII 时两者等长，不打印，原有输出一个字节都不变。
+                u = utf8_head(data)
+                if u and len(u.encode("utf-8")) > len(frag):
+                    print("  UTF-8: %r" % u)
                 subs = binwalk(data)
                 if subs:
                     print("  内嵌: %s" % ", ".join(nm for _, nm in subs[:5]))
@@ -1462,7 +1772,18 @@ def main():
                 flag = "" if ctype in known else "   <== 非标准块"
                 extra = ""
                 if ctype in ("tEXt", "iTXt", "zTXt"):
-                    extra = "  " + repr(body[:120])
+                    # 文本块直接解出来给人看。以前一律 repr(body)，于是中文全变成
+                    # \xe4\xb8\xba... —— 前面还带着 iTXt 块头的 5 个 \0（关键词结束 /
+                    # 压缩标志 / 压缩方法 / 语言标签结束 / 译名结束），根本没法读，
+                    # 用户只能再拿去 codec 页手工解一遍。
+                    got = png_text([(ctype, length, body)])
+                    if got:
+                        k, v = got[0]
+                        extra = "  %s = %s" % (k, v[:100])
+                    else:
+                        # 解不出来（块损坏 / 编码不规范）才退回原始字节：
+                        # 一律返回文本的话，真碰上坏块连字节都看不到了
+                        extra = "  " + repr(body[:120])
                 print("  %-6s %6d%s%s" % (ctype, length, flag, extra))
             return 0
 
@@ -1571,6 +1892,66 @@ def main():
             )
             print_grid(res, quiet=quiet)
             return 0
+
+        if cmd.startswith("hide-"):
+            # 四个写入命令共用「内容从哪来、写到哪去」的处理
+            if cmd == "hide-grid":
+                # 唯一不需要输入文件的写入命令：输入是一串位流，不是图片
+                dst, ncol, nrow, nbits, W, H = hide_grid(
+                    opt("--payload", str, None),
+                    out=out,
+                    cols=opt("--cols", int, None),
+                    rows=opt("--rows", int, None),
+                    cell=opt("--cell", int, 10),
+                )
+                print(dst)
+                if not quiet:
+                    sys.stderr.write("已写出 %d×%d 格（%d 位，图 %d×%d 像素）\n"
+                                     % (ncol, nrow, nbits, W, H))
+                return 0
+
+            payload = _payload_of(opt("--payload", str, None),
+                                  opt("--payload-file", str, None))
+
+            if cmd == "hide-tail":
+                dst, n0, n1 = hide_tail(path, payload, out)
+                print(dst)
+                if not quiet:
+                    sys.stderr.write("原文件 %d 字节 + 追加 %d 字节\n" % (n0, n1))
+                    if tail_kind(read(path)) is None:
+                        sys.stderr.write(
+                            "  ⚠ 这个格式的「文件自然结尾」算不出来，`tail` 查不回来。\n"
+                            "    取的时候按字节数手工切末尾 %d 字节；"
+                            "想要能查回来，换成 PNG / JPEG / GIF / ZIP / MP4\n" % n1)
+                return 0
+
+            if cmd == "hide-pngtext":
+                try:
+                    text = payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ValueError(
+                        "hide-pngtext 只收文本；二进制内容用 hide-tail（PNG 块里也能塞，但不必）")
+                dst, typ, nb = hide_pngtext(path, text, out,
+                                           opt("--key", str, "Comment"))
+                print(dst)
+                if not quiet:
+                    sys.stderr.write("已插入 %s 块（正文 %d 字节）\n" % (typ, nb))
+                return 0
+
+            if cmd == "hide-lsb":
+                dst, nbits, _npix = hide_lsb(path, payload, out)
+                print(dst)
+                if not quiet:
+                    sys.stderr.write("写入 %d 位，占 %d 个像素的 RGB 最低位\n"
+                                     % (nbits, -(-nbits // 3)))
+                    if read(path)[:8] != b"\x89PNG\r\n\x1a\n":
+                        sys.stderr.write(
+                            "  原图不是 PNG，像素已转存为新 PNG —— "
+                            "JPEG 有损压缩会冲掉最低位，不能原地保存\n")
+                return 0
+
+            _err("未知子命令：%s" % cmd)
+            return 2
 
         if cmd == "meta":
             info = meta(path)

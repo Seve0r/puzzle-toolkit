@@ -177,6 +177,11 @@ TABS = [
             {"name": "spec", "label": "音频频谱图"},
             {"name": "grid", "label": "点阵图读 bit 流"},
             {"name": "meta", "label": "文件类型与熵"},
+            # ---- 写入方向：反着来，把数据藏进文件（出题 / 自测用）
+            {"name": "hide-tail", "label": "藏 · 文件尾追加"},
+            {"name": "hide-pngtext", "label": "藏 · PNG 文本块"},
+            {"name": "hide-lsb", "label": "藏 · LSB 最低位"},
+            {"name": "hide-grid", "label": "藏 · 位流画成点阵图"},
         ],
     },
     # 进制面板：输入一个数，直接列出它 2..36 的全部写法（不走「结果」文本框，
@@ -266,6 +271,21 @@ _BASE_NAMES = {2: "二进制", 8: "八进制", 10: "十进制", 16: "十六进�
 _NUM_BASES = [("", "自动识别")] + [
     (str(b), _BASE_NAMES.get(b, "%d 进制" % b)) for b in range(2, 37)
 ]
+
+# ---------------------------------------------------------------------------
+# 写入方向（hide-*）的共用参数。四个命令都要「藏什么」和「写到哪」，
+# 抽出来免得四份各写一遍、改一处漏三处。
+# ---------------------------------------------------------------------------
+_HIDE_PAYLOAD = [
+    {"key": "payload", "type": "textarea", "label": "要藏的内容", "rows": 3,
+     "placeholder": "中文/英文都行。要藏二进制文件请去命令行用 --payload-file",
+     "hint": "藏完用 tail / exif / lsb / grid 就能读回来"},
+]
+_HIDE_OUT = {
+    "key": "out", "type": "text", "label": "输出路径",
+    "placeholder": "留空 = 原名.hidden.扩展名",
+}
+
 
 PARAMS = {
     "mojibake": [
@@ -446,6 +466,30 @@ PARAMS = {
          "choices": [("row", "按行"), ("col", "按列")]},
         {"key": "invert", "type": "check", "label": "强制深色=1",
          "hint": "默认两个方向都试；勾上就只认深色"},
+    ],
+    # ---- 写入方向（反着来：把数据藏进文件）
+    # 默认输出「原名.hidden.扩展名」，**绝不覆盖原文件**；--out 指向原文件时
+    # 脚本会直接报错。所以「输出路径」留空是最省事的用法。
+    "stego/hide-tail": _HIDE_PAYLOAD + [_HIDE_OUT],
+    "stego/hide-pngtext": [
+        {"key": "payload", "type": "textarea", "label": "要藏的内容", "rows": 3,
+         "placeholder": "中文/英文都行", "hint": "含中文会自动用 iTXt 块"},
+        {"key": "key", "type": "text", "label": "关键词",
+         "placeholder": "默认 Comment"},
+        _HIDE_OUT,
+    ],
+    "stego/hide-lsb": _HIDE_PAYLOAD + [_HIDE_OUT],
+    "stego/hide-grid": [
+        {"key": "payload", "type": "textarea", "label": "0/1 位流", "rows": 5,
+         "placeholder": "把 stego grid 读出来的那串 0/1 粘过来（换行/空格会忽略）",
+         "hint": "不是 0/1 的话，先用编码页的 bin 把文本转成位流"},
+        {"key": "cols", "type": "int", "label": "列数", "min": 1, "max": 9999,
+         "hint": "留空自动取接近正方形"},
+        {"key": "rows", "type": "int", "label": "行数", "min": 1, "max": 9999,
+         "hint": "同上"},
+        {"key": "cell", "type": "int", "label": "每格像素", "min": 2, "max": 200,
+         "hint": "默认 10；太小的格子边界分不清，网格检测会跑偏"},
+        _HIDE_OUT,
     ],
     # ---------------- num ----------------
     # 只有一个选项：输入的那串数按什么进制读。输出固定是 2..36 全列。

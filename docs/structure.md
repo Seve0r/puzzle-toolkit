@@ -11,10 +11,10 @@
 | `codec.py` | 3266 | 187 | 16 | `main` 386 行 | 编码识别与解码 |
 | `classic.py` | 1769 | 109 | 18 | `main` 268 行 | 古典密码 |
 | `hashcrypto.py` | 1228 | 51 | 8 | `main` 288 行 | 哈希与现代密码 |
-| `stego.py` | 1596 | 57 | 7 | `main` 250 行 | 文件隐写 |
+| `stego.py` | 1977 | 68 | 8 | `main` 328 行 | 文件隐写 |
 | `num.py` | 227 | 13 | — | `main` 96 行 | 进制转换（数值视角） |
-| `ui.py` | 2059 | 43 | 4 | `run_action` 182 行 | 本地界面（HTTP + 内嵌 HTML/JS） |
-| `ui_params.py` | 489 | 21 | 8 | `_pigpen_slots_json` 22 行 | 界面参数表（纯数据，不 import codec） |
+| `ui.py` | 2119 | 46 | 4 | `run_action` 182 行 | 本地界面（HTTP + 内嵌 HTML/JS） |
+| `ui_params.py` | 533 | 23 | 10 | `_pigpen_slots_json` 22 行 | 界面参数表（纯数据，不 import codec） |
 
 ---
 
@@ -361,17 +361,18 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
 
 ## 四、`stego.py`
 
-1590 行 / 57 个顶层对象 / 7 个分区。
+1966 行 / 68 个顶层对象 / 8 个分区。
 
 | 区 | 行范围 | 行数 | 内容 |
 |---|---:|---:|---|
-| 魔数 | 52–223 | 172 | `read` / `binwalk` / `_gif_end` / `tail_data` / `strings` / `mark_suspect` |
-| 图片 | 224–575 | 352 | `open_img` / `lsb_extract` / `lsb_scan` / `png_chunks` / `png_text` / `exif_info` / `qr_scan` |
-| ZIP | 576–658 | 83 | `zip_entries` / `zip_comment` / `zip_fake_encrypt` / `zip_extract` |
-| 音频 | 659–684 | 26 | `spectrum`（要 `ffmpeg`） |
-| 点阵网格（grid） | 685–1278 | **594** | `_png_canvas` / `canvas_of` / `_png_encode_rgb` / `inverted_copy` / `_otsu_split` / `_fit_axis` / `grid_read` / `print_grid` |
-| 杂项 | 1279–1323 | 45 | `entropy` / `meta` / `hexdump` |
-| CLI | 1324–1596 | 273 | `main`（233 行） |
+| 魔数 | 66–302 | 237 | `read` / `binwalk` / `_gif_end` / `_iso_end` / `tail_data` / `tail_kind` / `strings` / `mark_suspect` |
+| 图片 | 303–678 | 376 | `open_img` / `lsb_extract` / `utf8_head` / `lsb_scan` / `png_chunks` / `png_text` / `exif_info` / `qr_scan` |
+| ZIP | 679–761 | 83 | `zip_entries` / `zip_comment` / `zip_fake_encrypt` / `zip_extract` |
+| 音频 | 762–787 | 26 | `spectrum`（要 `ffmpeg`） |
+| 点阵网格（grid） | 788–1381 | **594** | `_png_canvas` / `canvas_of` / `_png_encode_rgb` / `inverted_copy` / `_otsu_split` / `_fit_axis` / `grid_read` / `print_grid` |
+| 写入方向（hide-*） | 1382–1581 | 200 | `_payload_of` / `_hide_dst` / `_png_chunk_bytes` / `hide_tail` / `hide_pngtext` / `hide_lsb` / `hide_grid` |
+| 杂项 | 1582–1626 | 45 | `entropy` / `meta` / `hexdump` |
+| CLI | 1627–1977 | 351 | `main`（312 行） |
 
 ### 改代码时从哪下手
 
@@ -379,12 +380,13 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
 |---|---|
 | 加一种容器格式的解析 | 照 `ZIP` 区那样，`xxx_entries` / `xxx_extract` 成对写 |
 | grid 读错格子 | `_otsu_split`（阈值）+ `_fit_axis`（格宽）；两个都有实测依据，改动前先看注释 |
-| LSB 看不出东西 | `lsb_scan`（按通道/位序枚举）+ `longest_printable`（挑最像人话的） |
-| 加子命令 | `main`（L1343） |
+| LSB 看不出东西 | `lsb_scan`（按通道/位序枚举）+ `longest_printable`（挑最像人话的）+ `utf8_head`（中文 payload 靠它显示） |
+| 要藏数据进去 | 「写入方向（hide-*）」区；新增一种藏法就照 `hide_tail` 的样子写，三条硬约束在区首注释里 |
+| 加子命令 | `main`（L1646） |
 
 ### 注意
 
-- **grid 区 575 行、9 个函数是一条完整链路**：纯标准库解 PNG → 二值化 →
+- **grid 区 594 行、9 个函数是一条完整链路**：纯标准库解 PNG → 二值化 →
   测格宽 → 读 0/1。`_png_canvas` / `canvas_of` 原本只被 `grid_read` 调用，
   所以放在 grid 区是对的。2026-11 给 `qr` 加反色重试时又在这里加了
   `_png_encode_rgb`（PNG 编码，和 `_png_canvas` 配成一对）和 `inverted_copy`
@@ -393,6 +395,12 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
   挪去「图片」区，那样 PNG 的读和写会分处两章。
 - `qr_scan` 原来误放在「音频」区（大概和 `spectrum` 一起加的），2026-11
   已归入「图片」。
+- **「写入方向」区是唯一「反着来」的**：其余七个区都在解析文件，只有它在
+  生成文件。三条硬约束（不覆盖原文件 / LSB 输出固定 PNG / 容量不够报错）写在
+  区首，改这里之前先读一遍 —— 每一条都对应一类「藏的时候成功、取的时候是
+  垃圾」的失败。它依赖 grid 区的 `_png_encode_rgb` 和 `canvas_of`，但**不要
+  为了"就近"把这两个搬过来**：编码器紧挨解码器（见上一条），搬了就把 PNG 的
+  读和写拆成两章了。
 - **纯标准库解 PNG**：位深 1/2/4/8/16，颜色类型 0/2/3/4/6，非隔行；
   装了 Pillow 才能读 JPEG/WebP/GIF。
 - `_otsu_split` 的阈值取**平台中点**而不是左端——取左端会让紧贴低峰的格子
@@ -428,7 +436,7 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
 
 ## 六、`ui.py` / `ui_params.py`
 
-### `ui.py`（2059 行）
+### `ui.py`（2119 行）
 
 本地界面：`http.server` + **内嵌的 HTML/CSS/JS**（单文件，不需要前端构建）。
 
@@ -439,20 +447,20 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
 
 | 部分 | 位置 | 职责 |
 |---|---|---|
-| `run_action(payload)` | L507 | 唯一后端入口，按 `tab` 分发到各页 |
+| `run_action(payload)` | L532 | 唯一后端入口，按 `tab` 分发到各页 |
 | `_encoding_names()` | L179 | 把注册表按「同一概念」去重（并查集），下拉框用 |
-| `_run_mojibake` | L390 | mojibake 的四条通路（显式编码对 / best / deep / 普通） |
-| `Handler._authed()` | L715 | 口令校验（`X-Token` 头 / `?token=`），不通过就 401 |
+| `_run_mojibake` | L415 | mojibake 的四条通路（显式编码对 / best / deep / 普通） |
+| `Handler._authed()` | L740 | 口令校验（`X-Token` 头 / `?token=`），不通过就 401 |
 | `_is_local_host()` | L69 | 判断监听地址是不是只有本机能连（决定要不要强制口令） |
 | `_run_stego` / `_run_num` / `_run_subcommand` | — | 各 tab 的执行 |
-| 内嵌 JS `doRun()` | L1806 | 收集控件值 → POST `/api/run` |
-| 内嵌 JS `buildSymbolPad` | L1517 | 按 slots 数据画可点的 SVG 方块网格（符号面板） |
-| 内嵌 JS `updateSymPrev` | L1612 | 输入框下方的实时图形预览 |
-| 内嵌 JS `updateSymOut` | L1642 | 结果框下方回显（符号直接画、字母按变体画回符号） |
-| 内嵌 JS `pigpenLive` | L1677 | 实时双向换算，输入即出结果 |
-| 内嵌 JS `syncParamsBtn` | L1422 | 窄屏参数带的折叠开关（桌面不显示这个按钮，见 PAGE 里的 `@media`） |
+| 内嵌 JS `doRun()` | L1865 | 收集控件值 → POST `/api/run` |
+| 内嵌 JS `buildSymbolPad` | L1576 | 按 slots 数据画可点的 SVG 方块网格（符号面板） |
+| 内嵌 JS `updateSymPrev` | L1671 | 输入框下方的实时图形预览 |
+| 内嵌 JS `updateSymOut` | L1701 | 结果框下方回显（符号直接画、字母按变体画回符号） |
+| 内嵌 JS `pigpenLive` | L1736 | 实时双向换算，输入即出结果 |
+| 内嵌 JS `syncParamsBtn` | L1474 | 窄屏参数带的折叠开关（桌面不显示这个按钮，见 PAGE 里的 `@media`） |
 
-### `ui_params.py`（489 行）
+### `ui_params.py`（533 行）
 
 纯数据：`TABS`（5 个页签）+ `PARAMS`（每页每个动作的参数表）。
 
