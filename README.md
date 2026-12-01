@@ -481,12 +481,24 @@ puzzle-toolkit/
     structure.md  ← 各脚本的代码结构图（维护者视角：改哪一段）
     testdata-prompt.md ← 让 AI 生成测试数据集的提示词
   tools/
+    check_all.py       ← **一条命令跑完所有校验**（双副本 / 结构图 / 回归 / 往返）
     check_structure.py ← 校验结构图与代码是否一致（默认只读，`--fix` 可回写）
     check_sync.py      ← 校验仓库版与 skill 版两份副本是否一致（只读）
     bench.py           ← 性能基准（计时 + 结果摘要比对）
     bench_baseline.json ← 基线，绑着测它的机器（CPU/核数/OS/Python 都记了）
   CHANGELOG.md    更新日志
 ```
+
+**`tools/check_all.py`**：改完代码跑这个就够了 —— 它依次跑双副本、结构图、
+回归数据集、`hide-*` 往返四项，任一项红就立刻停下并打印完整原因。
+
+```bash
+python3 tools/check_all.py      # 全绿退出 0
+python3 tools/check_all.py -v   # 连每步的完整输出一起打出来
+```
+
+（`tests/roundtrip.py` 就挂在它下面。那四个 `hide-*` 命令的价值全在往返，
+`tests/run.py` 的「一条用例 = 跑一条命令」模型表达不了，所以单独一份。）
 
 **`tools/check_structure.py`**：结构图里全是硬编码行号，改一行代码就可能集体漂。
 这个脚本按 `ast` 重算一遍再和文档比对：

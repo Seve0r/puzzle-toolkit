@@ -43,6 +43,13 @@ def check(case, tmp, verbose=False):
     exp = case.get("expect") or {}
     if "unknown" in exp:
         return "skip", "数据集标注 unknown：%s" % exp["unknown"], "", ""
+    if not exp:
+        # 没有 expect 的用例只会「跑一遍看崩不崩」，什么都不比对 —— 等于空过，
+        # 永远是绿的。这比没有这条用例更糟：它让人以为覆盖到了。
+        # 原先只在 docs/testdata-prompt.md 里承诺过链式字段（run.py 并不支持），
+        # 照那份文档写出来的用例就会落进这个坑。当前 dataset 272 条全都有
+        # expect，所以这条保护不会误伤存量。
+        return "fail", "用例没有 expect 字段：只会跑不比对，等于空过", "", ""
 
     # requires：用例依赖的外部命令（zbarimg / ffmpeg…）。缺了直接 skip 而不是
     # fail —— 「本机没装」不等于「功能坏了」。否则没装 zbar 的机器上整份基线

@@ -1551,13 +1551,16 @@ def hide_lsb(path, payload, out=None):
             % (need_bits, w, h, cap, w, h))
 
     planes_out = (R, G, B)
-    i = 0
+    px = ci = 0
     for byte in data:
         for k in range(7, -1, -1):      # 高位在前，和 bytes_to_bits 一致
-            px, ci = divmod(i, 3)
             tgt = planes_out[ci]
             tgt[px] = (tgt[px] & 0xFE) | ((byte >> k) & 1)   # 只改最低位
-            i += 1
+            # 两个计数器递增代替 divmod(i, 3)：1 MB 的 payload 是 800 万次除法
+            ci += 1
+            if ci == 3:
+                ci = 0
+                px += 1
 
     dst = _hide_dst(path, out, ".png")
     with open(dst, "wb") as f:
@@ -1607,9 +1610,10 @@ def hide_grid(bits_text, out=None, cols=None, rows=None, cell=10):
     # 0 = 深色块，1 = 浅色块 —— 与 grid_read 的默认极性「浅色=1」一致。
     # 反过来（1=黑）虽然也能读，但必须记得加 --invert，而极性自动判定会被
     # 「取反后碰巧能按 gb18030 解成 'n闆6'」这种假象骗到错误方向。
-    dark = 0
-    plane = bytes([dark]) * (W * H)
-    R, G, B = bytearray(plane), bytearray(plane), bytearray(plane)
+    #
+    # bytearray(n) 的零初始化正好就是深色底：不要先造一份 bytes 再复制三份，
+    # 百万像素的图那样等于同时存在 4 份全图。
+    R, G, B = bytearray(W * H), bytearray(W * H), bytearray(W * H)
 
     for y in range(rows):
         base = y * cols
@@ -1623,7 +1627,7 @@ def hide_grid(bits_text, out=None, cols=None, rows=None, cell=10):
                 G[off:off + cell] = b"\xff" * cell
                 B[off:off + cell] = b"\xff" * cell
 
-    dst = _unique(out) if out else _unique("grid.hidden.png")
+    dst = out if out else _unique("grid.hidden.png")
     d = os.path.dirname(os.path.abspath(dst))
     if d:
         os.makedirs(d, exist_ok=True)
@@ -1964,9 +1968,17 @@ def main():
                     # 自动检测在规整合成图上仍有歧义（见 hide_grid 里的注释），
                     # 所以把能 100% 取回的参数直接打出来，10 行换「永远取得回来」。
                     m = cell // 2
+                    # 用相对路径而不是 basename：--out out/g.png 时 basename 只剩
+                    # g.png，用户在别的目录照抄就找不到文件。
                     sys.stderr.write(
                         "  读回：stego.py grid %s --cols %d --rows %d --cell %d --off %d,%d\n"
-                        % (os.path.basename(dst), ncol, nrow, cell, m, m))
+                        % (os.path.relpath(dst), ncol, nrow, cell, m, m))
+                    if cell < 3:
+                        # _fit_axis 的最小格宽是 3，所以 cell=2 的图自动检测必然
+                        # 报「图太小」—— 不是画错了，是检测下限，必须用上面那行。
+                        sys.stderr.write(
+                            "  ⚠ cell=2 时 grid 的自动检测用不上（最小格宽 3），"
+                            "只能照上面那行参数读回\n")
                 return 0
 
             payload = _payload_of(opt("--payload", str, None),

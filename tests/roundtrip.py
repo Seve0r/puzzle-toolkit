@@ -25,6 +25,12 @@ sys.path.insert(0, ROOT)
 
 import stego                                                  # noqa: E402
 
+# 用例全靠 assert 校验，而 -O 会把 assert 整段编译掉 —— 那时这份测试会输出
+# 「9 项通过」却是假的，比没有测试更糟。宁可拒绝运行。
+if sys.flags.optimize:
+    sys.exit("roundtrip.py 用断言做校验，python3 -O 会把断言全部跳过、"
+             "输出假的「全部通过」。请用不带 -O 的方式运行（python3 tests/roundtrip.py）。")
+
 VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
 CASES = []
 
@@ -35,9 +41,17 @@ def case(fn):
 
 
 def run(args, cwd):
-    """跑一条 stego 子命令，返回 (退出码, stdout, stderr)。"""
-    p = subprocess.run([sys.executable, STEGO] + list(args), cwd=cwd,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    """跑一条 stego 子命令，返回 (退出码, stdout, stderr)。
+
+    带 timeout：某个子命令卡死时不能让整份测试一起挂住（没超时就永远不返回，
+    跑 CI 的人只能 Ctrl+C，还以为是测试慢）。
+    """
+    try:
+        p = subprocess.run([sys.executable, STEGO] + list(args), cwd=cwd,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=60)
+    except subprocess.TimeoutExpired:
+        return 124, "", "超时（60s）：%s" % " ".join(str(a) for a in args)
     return (p.returncode,
             p.stdout.decode("utf-8", "replace"),
             p.stderr.decode("utf-8", "replace"))
