@@ -219,16 +219,38 @@ def _iso_end(data):
     return pos
 
 
+def _png_end(data):
+    """PNG 真正的结束位置：顺序走块，遇到第一个 IEND 就停。返回结束偏移或 None。
+
+    ★ 不能用 `rfind(b"IEND")`：尾部附加数据里只要碰巧出现 "IEND" 这四个字节
+      （追加的文本 `JUNK-IEND-JUNK` 就够），rfind 会指到垃圾里那个词上，
+      报出的「文件尾」落在垃圾中间，于是 15 字节的附加数据只报出 1 字节。
+      同一处误用还会让 hide_pngtext 把新块插进垃圾区，藏了却取不出来。
+      png_chunks() 用的就是这个顺序解析，这里只是把偏移也算出来。
+    """
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, n = 8, len(data)
+    while pos + 8 <= n:
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if ctype == b"IEND":
+            return end if end <= n else None
+        if end > n:
+            return None                 # 长度越界，结构已经坏了
+        pos = end
+    return None
+
+
 def tail_data(data):
     """找"文件正式结束符之后还有东西"的情况"""
     res = []
     # PNG
     if data[:8] == b"\x89PNG\r\n\x1a\n":
-        i = data.rfind(b"IEND")
-        if i >= 0:
-            end = i + 8
-            if end < len(data):
-                res.append(("PNG IEND", end, data[end:]))
+        end = _png_end(data)            # 顺序解析，不能 rfind（见 _png_end 注释）
+        if end is not None and end < len(data):
+            res.append(("PNG IEND", end, data[end:]))
     # JPEG
     if data[:3] == b"\xff\xd8\xff":
         i = data.rfind(b"\xff\xd9")
@@ -1407,6 +1429,23 @@ def _payload_of(text, file_path):
     return text.encode("utf-8")
 
 
+def _unique(dst):
+    """产物已存在就退让成 `name-2.ext`，绝不静默覆盖上一次的成果。
+
+    硬约束 ①「绝不覆盖」原先只挡了原文件，没挡上一次的产物：对同一张 cover
+    连做两次不同的藏写，第二次会把第一次悄悄盖掉，第一次的内容永久消失。
+    出题时连着试几种藏法恰恰是最常见的操作。
+    """
+    if not os.path.exists(dst):
+        return dst
+    stem, ext = os.path.splitext(dst)
+    for i in range(2, 1000):
+        alt = "%s-%d%s" % (stem, i, ext)
+        if not os.path.exists(alt):
+            return alt
+    raise ValueError("同名产物已经堆了 1000 个：%s" % dst)
+
+
 def _hide_dst(path, out, force_ext=None):
     """算输出路径。给了 --out 就用它，否则在原名后插 .hidden。
 
@@ -1421,10 +1460,10 @@ def _hide_dst(path, out, force_ext=None):
         d = os.path.dirname(os.path.abspath(out))
         if d:
             os.makedirs(d, exist_ok=True)
-        return out
+        return out              # 显式指定的路径是明确意图，允许覆盖
     d = os.path.dirname(os.path.abspath(path))
     stem, ext = os.path.splitext(os.path.basename(path))
-    return os.path.join(d, stem + ".hidden" + (force_ext or ext))
+    return _unique(os.path.join(d, stem + ".hidden" + (force_ext or ext)))
 
 
 def _png_chunk_bytes(typ, body):
@@ -1473,10 +1512,10 @@ def hide_pngtext(path, text, out=None, key="Comment"):
         body = k + b"\x00" + b"\x00\x00" + b"\x00" + b"\x00" + text.encode("utf-8")
         typ = b"iTXt"
 
-    i = data.rfind(b"IEND")
-    if i < 4:
-        raise ValueError("这个 PNG 没有 IEND 块，结构不完整")
-    start = i - 4                       # 退到 IEND 的 4 字节长度字段前面
+    png_end = _png_end(data)
+    if png_end is None:
+        raise ValueError("这个 PNG 没有完整的 IEND 块，结构不完整")
+    start = png_end - 12                # IEND 块 = 长度4 + 类型4 + CRC4
     dst = _hide_dst(path, out, ".png")
     with open(dst, "wb") as f:
         f.write(data[:start] + _png_chunk_bytes(typ, body) + data[start:])
@@ -1499,28 +1538,31 @@ def hide_lsb(path, payload, out=None):
     # 写入结束的位置。不补的话，位流后面接的是原图 LSB 噪声，万一碰巧连着几个
     # 可打印字节，取出来就会拖一串垃圾。
     data = payload + b"\x00"
-    bits = []
-    for byte in data:
-        for k in range(7, -1, -1):      # 高位在前，和 bytes_to_bits 一致
-            bits.append((byte >> k) & 1)
 
+    # 容量先算、再写。原先先把 payload 展开成 bits 列表（每个位一个 Python int），
+    # 1 MB 的 payload 就是 800 万个对象、光列表本身几百 MB —— 而容量检查排在
+    # 展开之后，等于先付出内存代价再报「藏不下」。现在流式写入，不建中间列表。
+    need_bits = len(data) * 8
     cap = w * h * 3                     # 每像素 3 位（R/G/B 各 1 位）
-    if len(bits) > cap:
+    if need_bits > cap:
         raise ValueError(
             "藏不下：需要 %d 位，这张 %d×%d 的图只有 %d 位（%d×%d×3）。"
             "换大一点的图，或者先把内容压缩"
-            % (len(bits), w, h, cap, w, h))
+            % (need_bits, w, h, cap, w, h))
 
     planes_out = (R, G, B)
-    for i, b in enumerate(bits):
-        px, ci = divmod(i, 3)
-        tgt = planes_out[ci]
-        tgt[px] = (tgt[px] & 0xFE) | b      # 只改最低位，肉眼看不出来
+    i = 0
+    for byte in data:
+        for k in range(7, -1, -1):      # 高位在前，和 bytes_to_bits 一致
+            px, ci = divmod(i, 3)
+            tgt = planes_out[ci]
+            tgt[px] = (tgt[px] & 0xFE) | ((byte >> k) & 1)   # 只改最低位
+            i += 1
 
     dst = _hide_dst(path, out, ".png")
     with open(dst, "wb") as f:
         f.write(_png_encode_rgb(w, h, bytes(R), bytes(G), bytes(B)))
-    return dst, len(bits), w * h
+    return dst, need_bits, w * h
 
 
 def hide_grid(bits_text, out=None, cols=None, rows=None, cell=10):
@@ -1553,9 +1595,20 @@ def hide_grid(bits_text, out=None, cols=None, rows=None, cell=10):
         cols = int(math.ceil(math.sqrt(n)))
         rows = -(-n // cols)
 
-    W, H = cols * cell, rows * cell
-    bg, fg = 255, 0                     # 白底黑块，和 Otsu 二值化的默认假设一致
-    plane = bytes([bg]) * (W * H)
+    # 半格留白。不是为了好看，是为了让 grid_read 的相位修正不被触发：
+    #   格子紧贴边缘时，_fit_axis 的量出的相位恰好等于「一格周期」，grid_read
+    #   就得赌「这条边算留白还是算第一列」。它的判据是「边缘那条方差大不大」，
+    #   而第一列全同色（'HELLO' 的 0,0,0,0,0 就是）时方差为 0 —— 跟纯留白
+    #   在像素上完全一样，**任何算法都分不出来**，于是少算一列。
+    #   留 0.5 格则让相位落进 [0, 0.6*cell)，那个分支直接不进来。
+    #   （留满一格没用：相位又变回一个整周期，照样要赌。）
+    margin = cell // 2
+    W, H = cols * cell + 2 * margin, rows * cell + 2 * margin
+    # 0 = 深色块，1 = 浅色块 —— 与 grid_read 的默认极性「浅色=1」一致。
+    # 反过来（1=黑）虽然也能读，但必须记得加 --invert，而极性自动判定会被
+    # 「取反后碰巧能按 gb18030 解成 'n闆6'」这种假象骗到错误方向。
+    dark = 0
+    plane = bytes([dark]) * (W * H)
     R, G, B = bytearray(plane), bytearray(plane), bytearray(plane)
 
     for y in range(rows):
@@ -1563,20 +1616,20 @@ def hide_grid(bits_text, out=None, cols=None, rows=None, cell=10):
         for x in range(cols):
             idx = base + x
             if idx >= n or s[idx] != "1":
-                continue                # 背景已经铺好了，只画前景
+                continue                # 0 保持深色底，只画浅色的 1
             for dy in range(cell):
-                off = (y * cell + dy) * W + x * cell
-                R[off:off + cell] = b"\x00" * cell
-                G[off:off + cell] = b"\x00" * cell
-                B[off:off + cell] = b"\x00" * cell
+                off = (y * cell + margin + dy) * W + x * cell + margin
+                R[off:off + cell] = b"\xff" * cell
+                G[off:off + cell] = b"\xff" * cell
+                B[off:off + cell] = b"\xff" * cell
 
-    dst = out or "grid.png"
+    dst = _unique(out) if out else _unique("grid.hidden.png")
     d = os.path.dirname(os.path.abspath(dst))
     if d:
         os.makedirs(d, exist_ok=True)
     with open(dst, "wb") as f:
         f.write(_png_encode_rgb(W, H, bytes(R), bytes(G), bytes(B)))
-    return dst, cols, rows, n, W, H
+    return dst, cols, rows, n, W, H, cell
 
 
 # ---------------------------------------------------------------- 杂项
@@ -1897,7 +1950,7 @@ def main():
             # 四个写入命令共用「内容从哪来、写到哪去」的处理
             if cmd == "hide-grid":
                 # 唯一不需要输入文件的写入命令：输入是一串位流，不是图片
-                dst, ncol, nrow, nbits, W, H = hide_grid(
+                dst, ncol, nrow, nbits, W, H, cell = hide_grid(
                     opt("--payload", str, None),
                     out=out,
                     cols=opt("--cols", int, None),
@@ -1908,6 +1961,12 @@ def main():
                 if not quiet:
                     sys.stderr.write("已写出 %d×%d 格（%d 位，图 %d×%d 像素）\n"
                                      % (ncol, nrow, nbits, W, H))
+                    # 自动检测在规整合成图上仍有歧义（见 hide_grid 里的注释），
+                    # 所以把能 100% 取回的参数直接打出来，10 行换「永远取得回来」。
+                    m = cell // 2
+                    sys.stderr.write(
+                        "  读回：stego.py grid %s --cols %d --rows %d --cell %d --off %d,%d\n"
+                        % (os.path.basename(dst), ncol, nrow, cell, m, m))
                 return 0
 
             payload = _payload_of(opt("--payload", str, None),

@@ -332,7 +332,12 @@ J K Q U，labuse 缺 W X Y Z），碰不到的图形解出来是 `?`。
 
 四个 `hide-*` 通用的：`--payload 内容` / `--payload-file 文件` / `--out 输出路径`。
 **默认输出 `原名.hidden.扩展名`，绝不覆盖原文件；`--out` 指向原文件会直接报错。**
+默认名已存在时自动退让成 `原名.hidden-2.png`，不会盖掉上一次藏的产物。
 藏完用上面 `tail` / `exif` / `lsb` / `grid` 就能原样读回来。
+
+`hide-grid` 不需要输入文件，默认输出 `grid.hidden.png`，并且会把能 100% 取回的
+参数直接打进提示条（`--cols N --rows M --cell C --off x,y`）—— 点阵图自动检测在
+「第一列恰好全同色」时与纯留白无法区分，照抄这行最稳。
 
 ### num.py —— 进制转换
 

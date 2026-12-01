@@ -11,7 +11,7 @@
 | `codec.py` | 3266 | 187 | 16 | `main` 386 行 | 编码识别与解码 |
 | `classic.py` | 1769 | 109 | 18 | `main` 268 行 | 古典密码 |
 | `hashcrypto.py` | 1228 | 51 | 8 | `main` 288 行 | 哈希与现代密码 |
-| `stego.py` | 1977 | 68 | 8 | `main` 328 行 | 文件隐写 |
+| `stego.py` | 2036 | 70 | 8 | `main` 334 行 | 文件隐写 |
 | `num.py` | 227 | 13 | — | `main` 96 行 | 进制转换（数值视角） |
 | `ui.py` | 2119 | 46 | 4 | `run_action` 182 行 | 本地界面（HTTP + 内嵌 HTML/JS） |
 | `ui_params.py` | 533 | 23 | 10 | `_pigpen_slots_json` 22 行 | 界面参数表（纯数据，不 import codec） |
@@ -361,18 +361,18 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
 
 ## 四、`stego.py`
 
-1966 行 / 68 个顶层对象 / 8 个分区。
+2036 行 / 70 个顶层对象 / 8 个分区。
 
 | 区 | 行范围 | 行数 | 内容 |
 |---|---:|---:|---|
-| 魔数 | 66–302 | 237 | `read` / `binwalk` / `_gif_end` / `_iso_end` / `tail_data` / `tail_kind` / `strings` / `mark_suspect` |
-| 图片 | 303–678 | 376 | `open_img` / `lsb_extract` / `utf8_head` / `lsb_scan` / `png_chunks` / `png_text` / `exif_info` / `qr_scan` |
-| ZIP | 679–761 | 83 | `zip_entries` / `zip_comment` / `zip_fake_encrypt` / `zip_extract` |
-| 音频 | 762–787 | 26 | `spectrum`（要 `ffmpeg`） |
-| 点阵网格（grid） | 788–1381 | **594** | `_png_canvas` / `canvas_of` / `_png_encode_rgb` / `inverted_copy` / `_otsu_split` / `_fit_axis` / `grid_read` / `print_grid` |
-| 写入方向（hide-*） | 1382–1581 | 200 | `_payload_of` / `_hide_dst` / `_png_chunk_bytes` / `hide_tail` / `hide_pngtext` / `hide_lsb` / `hide_grid` |
-| 杂项 | 1582–1626 | 45 | `entropy` / `meta` / `hexdump` |
-| CLI | 1627–1977 | 351 | `main`（312 行） |
+| 魔数 | 66–324 | 259 | `read` / `binwalk` / `_gif_end` / `_iso_end` / `tail_data` / `tail_kind` / `strings` / `mark_suspect` |
+| 图片 | 325–700 | 376 | `open_img` / `lsb_extract` / `utf8_head` / `lsb_scan` / `png_chunks` / `png_text` / `exif_info` / `qr_scan` |
+| ZIP | 701–783 | 83 | `zip_entries` / `zip_comment` / `zip_fake_encrypt` / `zip_extract` |
+| 音频 | 784–809 | 26 | `spectrum`（要 `ffmpeg`） |
+| 点阵网格（grid） | 810–1403 | **594** | `_png_canvas` / `canvas_of` / `_png_encode_rgb` / `inverted_copy` / `_otsu_split` / `_fit_axis` / `grid_read` / `print_grid` |
+| 写入方向（hide-*） | 1404–1634 | 231 | `_payload_of` / `_hide_dst` / `_png_chunk_bytes` / `hide_tail` / `hide_pngtext` / `hide_lsb` / `hide_grid` |
+| 杂项 | 1635–1679 | 45 | `entropy` / `meta` / `hexdump` |
+| CLI | 1680–2036 | 357 | `main`（312 行） |
 
 ### 改代码时从哪下手
 
@@ -382,7 +382,7 @@ _ENABLE_LATIN1_MOJIBAKE = False   # L1237
 | grid 读错格子 | `_otsu_split`（阈值）+ `_fit_axis`（格宽）；两个都有实测依据，改动前先看注释 |
 | LSB 看不出东西 | `lsb_scan`（按通道/位序枚举）+ `longest_printable`（挑最像人话的）+ `utf8_head`（中文 payload 靠它显示） |
 | 要藏数据进去 | 「写入方向（hide-*）」区；新增一种藏法就照 `hide_tail` 的样子写，三条硬约束在区首注释里 |
-| 加子命令 | `main`（L1646） |
+| 加子命令 | `main`（L1699） |
 
 ### 注意
 
