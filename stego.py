@@ -700,6 +700,12 @@ def qr_module_size(path):
 
 # ---------------------------------------------------------------- ZIP
 
+# 展开上限：单个条目 / 全部条目之和。16 KB 的压缩包能声明 16 MiB 全零，
+# 不设限就等于把内存交给文件作者。
+MAX_ZIP_ONE = 64 << 20
+MAX_ZIP_TOTAL = 256 << 20
+
+
 def zip_entries(data):
     """不依赖 unzip，自己解析中央目录"""
     entries = []
@@ -766,18 +772,65 @@ def zip_extract(data, entries):
 
     原来有个 password 参数但完全没用到——标准库 zipfile 不支持解密，
     留着只会让人以为能解密码。
+
+    ★ 两条上限：单个条目 64 MB、全部合计 256 MB。压缩炸弹可以做到 16 KB 的
+      输入声明 16 MiB 全零（实测进程峰值 +32 MB），不设限就等于把内存交给
+      文件作者。声明的 usize 先看一遍，实际读的时候再按分块累计 —— 声明可以
+      撒谎，实际吐出多少才作数。
     """
     import io
     import zipfile
+
+    declared = sum((e.get("usize") or 0) for e in entries)
+    if declared > MAX_ZIP_TOTAL:
+        raise ValueError(
+            "ZIP 声明展开后共 %d 字节，超过上限 %d —— 疑似压缩炸弹"
+            % (declared, MAX_ZIP_TOTAL))
+    for e in entries:
+        if (e.get("usize") or 0) > MAX_ZIP_ONE:
+            raise ValueError(
+                "条目 %s 声明 %d 字节，超过单文件上限 %d —— 疑似压缩炸弹"
+                % (e["name"][:60], e["usize"], MAX_ZIP_ONE))
+
     buf = io.BytesIO(data)
     zf = zipfile.ZipFile(buf)
     res = {}
+    total = 0
+    chunk_size = 1 << 20
     for e in entries:
         try:
-            res[e["name"]] = zf.read(e["name"])
+            fh = zf.open(e["name"])
         except Exception:
-            # 加密、损坏、不支持的压缩算法都会走到这里
+            res[e["name"]] = None       # 加密 / 损坏 / 不支持的算法
+            continue
+        parts = []
+        got = 0
+        oversize = False
+        try:
+            while True:
+                b = fh.read(chunk_size)
+                if not b:
+                    break
+                got += len(b)
+                total += len(b)
+                if got > MAX_ZIP_ONE or total > MAX_ZIP_TOTAL:
+                    oversize = True
+                    break
+                parts.append(b)
+        except Exception:
             res[e["name"]] = None
+            continue
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        if oversize:
+            # 实际比声明大：直接抛，不静默截断（截断会写出一份坏文件）
+            raise ValueError(
+                "条目 %s 实际展开超过上限（单文件 %d / 合计 %d 字节）"
+                "—— 疑似压缩炸弹" % (e["name"][:60], MAX_ZIP_ONE, MAX_ZIP_TOTAL))
+        res[e["name"]] = b"".join(parts)
     return res
 
 
@@ -815,6 +868,13 @@ def spectrum(path, out=None):
 
 _PNG_NCH = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
+# 资源上限（给「拒绝」用的，不是性能调优）：解压炸弹的输入可以只有十几 KB，
+# 只有卡住上限才防得住 —— 把检查放在解压之后等于没设。
+# ZIP 的两个上限在 ZIP 区，用的是同一套思路。
+MAX_PIXELS = 6000000            # PNG 宽×高，约 2450²，够用且不至于吃光内存
+MAX_DECOMPRESSED = 32 << 20     # PNG 按 IHDR 声明的解压字节上限（最坏 4 通道 ≈ 24 MB）
+MAX_CELLS = 1000000             # grid 的格子总数；再往上采样循环会从慢变成卡死
+
 
 def _png_canvas(data):
     """纯标准库解非隔行 PNG。返回 (w, h, [R, G, B, A])，平面都是 bytes(w*h)。"""
@@ -843,10 +903,26 @@ def _png_canvas(data):
     nch = _PNG_NCH.get(ctype)
     if nch is None:
         raise ValueError("不支持的 PNG 颜色类型 %d" % ctype)
-    raw = zlib.decompress(b"".join(idat))
     bits_pp = nch * depth
     stride = (w * bits_pp + 7) // 8
     bpp = max(1, (bits_pp + 7) // 8)
+
+    # ★ 尺寸校验必须在解压**之前**，用 IHDR 声明的值算。zlib.decompress 会一次
+    #   性把整张图解出来：18 KB 的 PNG 声明 2501x2500 就是 18 MB，而原先的上限
+    #   在 grid_read 里、等 canvas_of() 返回之后才检查 —— 那时内存已经付出去了。
+    need = h * (1 + stride)             # 每行开头 1 字节 filter type
+    if w * h > MAX_PIXELS:
+        raise ValueError("图太大（%dx%d），先裁小一点" % (w, h))
+    if need > MAX_DECOMPRESSED:
+        raise ValueError(
+            "按 IHDR 声明要解压 %d 字节（%dx%d），超过上限 %d"
+            % (need, w, h, MAX_DECOMPRESSED))
+    # 增量解压并限制输出：IHDR 可以撒谎（声明 1x1 却在 IDAT 里塞几十 MB），
+    # 所以实际吐出多少也要卡住，不能只看声明。
+    d = zlib.decompressobj()
+    raw = d.decompress(b"".join(idat), need)
+    if d.unconsumed_tail or len(raw) > need:
+        raise ValueError("PNG 的 IDAT 解压后超过 IHDR 声明的尺寸")
     prev = bytes(stride)
     rows = []
     p = 0
@@ -1271,6 +1347,13 @@ def grid_read(path, channel=None, cols=None, rows=None, cell=None, off=None,
     nrow = rows if rows else int((h - oy + ph_ * 0.15) // ph_)
     if ncol < 1 or nrow < 1:
         raise ValueError("算出 %dx%d 格，检查 --cell / --off" % (ncol, nrow))
+    # 格数上限。界面允许 rows/cols 各到 9999，乘积接近一亿格 —— 坐标超出图片后
+    # 会反复采样边缘像素，实测 600x600 格（36 万）就要 1.2 秒，再往上只会卡死。
+    if ncol * nrow > MAX_CELLS:
+        raise ValueError(
+            "要切 %d×%d = %d 格，超过上限 %d；这张图只有 %d×%d 像素，"
+            "每格至少要几个像素才有意义"
+            % (ncol, nrow, ncol * nrow, MAX_CELLS, w, h))
 
     vals = []
     for r in range(nrow):
@@ -1452,11 +1535,20 @@ def _hide_dst(path, out, force_ext=None):
     force_ext 用于「输出格式和输入不同」的情况（hide-lsb 一律 PNG）。
     """
     if out:
-        # 用 realpath 比较：`./x.png` 与 `x.png`、符号链接、以及大小写不敏感的
-        # 文件系统都要挡住 —— 这类"看起来不是同一个路径"的写法最危险。
-        if os.path.realpath(out) == os.path.realpath(path):
+        # realpath 比较挡得住 `./x.png` 与 `x.png`、符号链接、大小写不敏感的文件系统
+        # —— 但**挡不住硬链接**：两个路径名指向同一个 inode，realpath 各不相同，
+        # 而 open(out,"wb") 照样把原文件截断改写。所以目标已存在时再用 samefile
+        # 判一次「是不是同一个文件」。
+        same = os.path.realpath(out) == os.path.realpath(path)
+        if not same and os.path.exists(out):
+            try:
+                same = os.path.samefile(path, out)
+            except OSError:
+                same = False
+        if same:
             raise ValueError(
-                "输出路径和原文件是同一个 —— 会覆盖原图且不可逆，换一个 --out")
+                "输出路径和原文件是同一个文件（硬链接也算）"
+                "—— 会覆盖原图且不可逆，换一个 --out")
         d = os.path.dirname(os.path.abspath(out))
         if d:
             os.makedirs(d, exist_ok=True)
@@ -2019,6 +2111,15 @@ def main():
                         sys.stderr.write(
                             "  原图不是 PNG，像素已转存为新 PNG —— "
                             "JPEG 有损压缩会冲掉最低位，不能原地保存\n")
+                    # 二进制 payload 能写进去，但取不回来：`lsb` 是启发式扫描
+                    # （找最长可打印片段，遇 NUL 截断），不是精确读取接口。
+                    # 「藏的时候成功、取的时候半截」正是这个模块最怕的失败，
+                    # 所以必须在这里就说，而不是等用户去 tail/lsb 时才发现。
+                    if any(b < 32 and b not in (9, 10, 13) for b in payload):
+                        sys.stderr.write(
+                            "  ⚠ 内容含控制字符 / NUL：`lsb` 的提取是启发式的"
+                            "（找最长可打印片段），取回来会被截断。\n"
+                            "    要藏任意二进制请用 hide-tail —— 那才是精确往返的通路\n")
                 return 0
 
             _err("未知子命令：%s" % cmd)

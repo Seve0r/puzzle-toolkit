@@ -33,6 +33,7 @@ STEPS = [
 
 def main():
     failed = []
+    skipped = 0
     for rel, title in STEPS:
         path = os.path.join(ROOT, rel)
         if not os.path.exists(path):
@@ -43,7 +44,9 @@ def main():
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         out = p.stdout.decode("utf-8", "replace")
         ok = p.returncode == 0
-        skipped = p.returncode == 2      # 约定：2 = 环境不支持，不是失败
+        # ★ 必须叫 is_skip 而不是 skipped：后者是外层计数器，同名会在第一轮
+        #   就把它覆盖成 bool，于是「跳过 N」永远报 0（第一版就是这么错的）。
+        is_skip = p.returncode == 2      # 约定：2 = 环境不支持，不是失败
         # 摘要取最后一行非空输出；要看细节加 -v，或者直接跑那一项
         tail = ""
         for line in reversed(out.strip().splitlines()):
@@ -54,8 +57,9 @@ def main():
             print("✅ %-24s %s" % (title, tail))
             if VERBOSE:
                 print(out.rstrip())
-        elif skipped:
+        elif is_skip:
             # 没装 skill 副本 / 缺外部命令这类，如实标跳过并说明原因
+            skipped += 1
             print("⏭  %-24s 跳过（这个环境不支持）%s" % (title, tail))
         else:
             print("❌ %-24s %s" % (title, tail))
@@ -63,10 +67,13 @@ def main():
             print(out.rstrip())          # 失败时无条件打印原因
 
     print()
+    # 分三项报数。原来只打印「全部通过（4 项）」，其中混着跳过的项 ——
+    # 前面虽然标了 ⏭，但总计一读像「4 项都验过了」，容易误判覆盖面。
+    print("通过 %d / 跳过 %d / 失败 %d（共 %d 项）"
+          % (len(STEPS) - len(failed) - skipped, skipped, len(failed), len(STEPS)))
     if failed:
         print("❌ %d 项失败：%s" % (len(failed), "、".join(failed)))
         return 1
-    print("✅ 全部通过（%d 项）" % len(STEPS))
     return 0
 
 

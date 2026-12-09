@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -155,6 +156,75 @@ def product_not_overwritten(tmp):
     assert "FIRST" in out, "第一份的内容被盖掉了：%r" % out
     code, out, err = run(["exif", "cover.hidden-2.png"], tmp)
     assert "SECOND" in out, "第二份内容不对：%r" % out
+
+
+@case
+def refuse_hardlink_out(tmp):
+    """--out 指向原文件的**硬链接**也必须拒绝。
+
+    realpath 比较挡不住硬链接：两个路径名指向同一 inode，realpath 各不相同，
+    而 open(out,"wb") 照样把原文件截断改写。得靠 samefile 才判得出来。
+    """
+    src = os.path.join(tmp, "hard_src.bin")
+    alias = os.path.join(tmp, "hard_alias.bin")
+    with open(src, "wb") as f:
+        f.write(b"ORIGINAL")
+    try:
+        os.link(src, alias)
+    except (OSError, AttributeError):
+        return                          # 文件系统不支持硬链接，不算失败
+    code, out, err = run(["hide-tail", "hard_src.bin", "--payload", "X",
+                          "--out", "hard_alias.bin"], tmp)
+    assert code != 0, "硬链接竟绕过了「--out 不得覆盖原文件」"
+    after = stego.read(src)
+    assert after == b"ORIGINAL", "原文件被改了：%r" % after
+
+
+@case
+def refuse_png_bomb(tmp):
+    """声明超大尺寸的 PNG 要在解压**之前**拒绝。
+
+    18 KB 的 PNG 声明 2501x2500，旧实现先 zlib.decompress 出 18 MB 再检查，
+    实测拒绝时进程峰值已涨 65 MB —— 上限放解压后面等于没设。
+    """
+    w, h = 2501, 2500                    # 6,252,500 像素 > MAX_PIXELS
+
+    def chunk(t, b):
+        return (struct.pack(">I", len(b)) + t + b +
+                struct.pack(">I", zlib.crc32(t + b) & 0xFFFFFFFF))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress((b"\x00" + b"\x00" * (w * 3)) * h, 9))
+           + chunk(b"IEND", b""))
+    with open(os.path.join(tmp, "bomb.png"), "wb") as f:
+        f.write(png)
+    code, out, err = run(["grid", "bomb.png"], tmp)
+    assert code != 0, "PNG 解压炸弹竟被接受"
+    assert "图太大" in err, "报错不对：%r" % err
+
+
+@case
+def refuse_zip_bomb(tmp):
+    """声明展开量超过上限的 ZIP 要拒绝，不能先解进内存。"""
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("big.bin", b"\x00" * (100 * 1024 * 1024))   # 声明 100 MB
+    with open(os.path.join(tmp, "bomb.zip"), "wb") as f:
+        f.write(buf.getvalue())
+    code, out, err = run(["unzip", "bomb.zip"], tmp)
+    assert code != 0, "ZIP 压缩炸弹竟被接受"
+    assert "压缩炸弹" in err or "上限" in err, "报错不对：%r" % err
+
+
+@case
+def refuse_grid_too_many_cells(tmp):
+    """rows×cols 超过上限要拒绝（界面允许 9999×9999 ≈ 一亿格，会把进程卡死）。"""
+    make_png(os.path.join(tmp, "big.png"), 200, 200)
+    code, out, err = run(["grid", "big.png", "--cols", "1200", "--rows", "1200"], tmp)
+    assert code != 0, "144 万格的请求竟被接受"
+    assert "超过上限" in err, "报错不对：%r" % err
 
 
 @case
